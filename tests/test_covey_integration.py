@@ -30,14 +30,16 @@ AC coverage map (plan R3 acceptance criteria):
        test_parent_and_child_cannot_touch_each_others_claims
        test_compaction_same_object_preserves_ownership
        test_same_object_reset_registers_fresh_principals
-       test_self_expiry_same_task_newer_fence_old_finish_rejected
+       test_self_expiry_same_task_finish_is_kept
+       test_takeover_old_finish_rejected_newer_fence_recovers
        test_self_expiry_different_task_recovers
        test_live_claim_blocks_different_task_without_stealing
        test_unreadable_claim_status_refuses_different_task_and_keeps_authority
        test_subagent_stop_releases_claim_no_calls_before_stop
        test_finalize_releases_claim
   AC5  test_renewal_many_ticks_and_delayed_tick_keep_headroom_bounded
-       test_delayed_tick_past_expiry_retires_not_renews
+       test_delayed_tick_past_expiry_renews_unreclaimed_claim
+       test_delayed_tick_after_takeover_retires_not_renews
        test_idle_runtime_issues_nothing_and_ticks_use_fresh_backend_keys
        test_teardown_under_db_lock_bounded_and_no_thread_left
        test_teardown_budget_exhaustion_releases_cwd_routing
@@ -377,6 +379,27 @@ def seed_task(covey_bin, db_path, orch_token, meta_id, title):
                        "--routing-key", "default")["subtask_id"]
 
 
+def rival_takes_over(covey_bin, db_path, subtask_id):
+    """A second executor claims a task whose lease has lapsed, which is the
+    only way a lapsed claim changes hands. Returns that executor's session
+    token and its claim (claim_id, fence_seq, lease_deadline)."""
+    rival = fresh_covey(covey_bin, db_path, "session", "register",
+                        "--agent-principal-id", "rival-executor",
+                        "--agent-instance-id", "rival-i1", "--role", "executor")
+    claim = fresh_covey(covey_bin, db_path, "subtask", "claim",
+                        "--session-token", rival["session_token"],
+                        "--subtask-id", subtask_id,
+                        "--lease-duration-ms", "60000")
+    return rival["session_token"], claim
+
+
+def rival_lets_go(covey_bin, db_path, rival_token, claim):
+    fresh_covey(covey_bin, db_path, "claim", "release",
+                "--session-token", rival_token,
+                "--claim-id", claim["claim_id"],
+                "--fence-seq", claim["fence_seq"])
+
+
 def assert_no_tokens(serialized, actual_tokens=()):
     """Neither the token grammar nor any actual issued token may appear."""
     for token in actual_tokens:
@@ -697,9 +720,11 @@ def test_same_object_reset_registers_fresh_principals(covey, covey_bin, tmp_path
     assert len(principals(db, "orchestrator")) == 1
 
 
-def test_self_expiry_same_task_newer_fence_old_finish_rejected(covey, covey_bin, agent_for, make_runtime):
-    # Maintenance stopped; the engine's own lease expiry does the retiring
-    # (no daemon needed). Honest short lease: 400 ms.
+def test_self_expiry_same_task_finish_is_kept(covey, covey_bin, agent_for, make_runtime):
+    # Maintenance stopped and the honest short lease (400 ms) really lapsed,
+    # but nobody took the task over. A lapsed lease only lets another executor
+    # claim the task: until one does, the claim is still this agent's and the
+    # finished work is recorded, not thrown away.
     h = covey(db_path="/unused/placeholder.db")
     rt = make_runtime(h, agent_for("live-agent"), lease_duration_ms=400,
                       renew_interval_ms=10000, heartbeat_interval_ms=10000)
@@ -707,16 +732,40 @@ def test_self_expiry_same_task_newer_fence_old_finish_rejected(covey, covey_bin,
     first = ok(rt.execute({"action": "start", "subtask_id": tid}))
     stop_background(rt)  # maintenance genuinely stopped; no ticks deliver
     sleep_until_ms(first["lease_deadline_ms"] + 500)  # real expiry of the real lease
-    # The lapsed claimant can no longer operate on the task: the stale
-    # authority is refused, not silently honored.
+    lapsed = ok(rt.execute({"action": "show", "subtask_id": tid}))
+    assert lapsed["ownership_health"] == "lease_expired"
+    assert ok(rt.execute({"action": "finish", "subtask_id": tid,
+                          "summary": "kept"}))["state"] == "completed"
+    shown = ok(rt.execute({"action": "show", "subtask_id": tid}))
+    assert [(o["summary"], o["fence_seq"]) for o in shown["attempt_outcomes"]] == [
+        ("kept", first["fence_seq"])]
+    assert len(principals(rt.db_file, "executor")) == 1  # the original claimant finished
+
+
+def test_takeover_old_finish_rejected_newer_fence_recovers(covey, covey_bin, agent_for, make_runtime):
+    # Once another executor took the lapsed task over, the old claimant's
+    # authority is stale: its finish is refused, not silently honored, and it
+    # leaves no receipt.
+    h = covey(db_path="/unused/placeholder.db")
+    rt = make_runtime(h, agent_for("live-agent"), lease_duration_ms=400,
+                      renew_interval_ms=10000, heartbeat_interval_ms=10000)
+    meta_id, tid, _ = seed_worklist(covey_bin, rt.db_file)
+    first = ok(rt.execute({"action": "start", "subtask_id": tid}))
+    stop_background(rt)  # maintenance genuinely stopped; no ticks deliver
+    sleep_until_ms(first["lease_deadline_ms"] + 500)  # real expiry of the real lease
+    rival_token, taken = rival_takes_over(covey_bin, rt.db_file, tid)
+    assert taken["fence_seq"] > first["fence_seq"]
     stale_finish = rt.execute({"action": "finish", "subtask_id": tid,
                                "summary": "stale attempt"})
     assert stale_finish["ok"] is False, stale_finish
-    # The SAME still-live agent self-recovers on the SAME task with a
-    # strictly newer fence.
+    shown = ok(rt.execute({"action": "show", "subtask_id": tid}))
+    assert shown["attempt_outcomes"] == []
+    # The task comes free again; the SAME still-live agent recovers on the
+    # SAME task with a strictly newer fence.
+    rival_lets_go(covey_bin, rt.db_file, rival_token, taken)
     recovered = ok(rt.execute({"action": "start", "subtask_id": tid}))
-    assert recovered["fence_seq"] > first["fence_seq"]
-    assert recovered["claim_id"] != first["claim_id"]
+    assert recovered["fence_seq"] > taken["fence_seq"]
+    assert recovered["claim_id"] not in (first["claim_id"], taken["claim_id"])
     shown = ok(rt.execute({"action": "show", "subtask_id": tid}))
     assert shown["ownership_health"] == "held"
     assert ok(rt.execute({"action": "finish", "subtask_id": tid,
@@ -771,7 +820,8 @@ def test_live_claim_blocks_different_task_without_stealing(covey, covey_bin, age
     assert held["subtask"]["state"] == "in_progress" and held["ownership_health"] == "held"
     assert ok(rt.execute({"action": "show", "subtask_id": other}))[
         "subtask"]["state"] == "available"
-    assert lease_deadline(rt) == first["lease_deadline_ms"]
+    # A call on the claim's own session may extend its lease, never shorten it.
+    assert lease_deadline(rt) >= first["lease_deadline_ms"]
     assert len(principals(rt.db_file, "executor")) == 1
     assert ok(rt.execute({"action": "finish", "subtask_id": tid,
                           "summary": "still mine"}))["state"] == "completed"
@@ -889,7 +939,7 @@ def test_renewal_many_ticks_and_delayed_tick_keep_headroom_bounded(covey, covey_
     assert fin["ok"] is True, fin
 
 
-def test_delayed_tick_past_expiry_retires_not_renews(covey, covey_bin, agent_for, make_runtime):
+def test_delayed_tick_past_expiry_renews_unreclaimed_claim(covey, covey_bin, agent_for, make_runtime):
     h = covey(db_path="/unused/placeholder.db")
     rt = make_runtime(h, agent_for("s1"), lease_duration_ms=1500,
                       renew_interval_ms=300, heartbeat_interval_ms=300)
@@ -901,19 +951,49 @@ def test_delayed_tick_past_expiry_retires_not_renews(covey, covey_bin, agent_for
     assert in_time > first["lease_deadline_ms"]
     assert renew_keys(rt.db_file)  # the in-time renewal really took effect
     sleep_until_ms(in_time + 300)  # the delayed tick arrives after real expiry
+    lapsed = ok(rt.execute({"action": "show", "subtask_id": tid}))
+    assert lapsed["ownership_health"] == "lease_expired"
+    rt.maintenance_once()          # nobody took the task over: the late renewal holds
+    status = ok(rt.execute({"action": "status"}))
+    assert status["active_claim"]["claim_id"] == first["claim_id"]
+    assert status["lost_reason"] is None
+    late = lease_deadline(rt)
+    assert late > now_ms()  # the lease is live again, under the same claim
+    backend = fresh_covey(covey_bin, rt.db_file, "subtask", "status", "--subtask-id", tid)
+    assert backend["claim"]["claim_id"] == first["claim_id"]
+    assert backend["claim"]["fence_seq"] == first["fence_seq"]
+    assert backend["claim"]["lease_deadline"] == late
+    assert ok(rt.execute({"action": "finish", "subtask_id": tid,
+                          "summary": "late but mine"}))["state"] == "completed"
+
+
+def test_delayed_tick_after_takeover_retires_not_renews(covey, covey_bin, agent_for, make_runtime):
+    h = covey(db_path="/unused/placeholder.db")
+    rt = make_runtime(h, agent_for("s1"), lease_duration_ms=1500,
+                      renew_interval_ms=300, heartbeat_interval_ms=300)
+    meta_id, tid, _ = seed_worklist(covey_bin, rt.db_file)
+    first = ok(rt.execute({"action": "start", "subtask_id": tid}))
+    stop_background(rt)
+    tick_when_due(rt)  # in time: renewal succeeds
+    in_time = lease_deadline(rt)
+    assert in_time > first["lease_deadline_ms"]
+    assert renew_keys(rt.db_file)  # the in-time renewal really took effect
+    sleep_until_ms(in_time + 300)  # real expiry; the delayed tick has not arrived
+    rival_token, taken = rival_takes_over(covey_bin, rt.db_file, tid)
     rt.maintenance_once()          # renewal is refused; must retire, not fake success
     status = ok(rt.execute({"action": "status"}))
     assert status["active_claim"] is None and status["lost_reason"] is not None
     assert status["maintenance_running"] is False
-    # The backend lease was never extended past the in-time renewal.
+    # The refused renewal left the new owner's claim exactly as it was.
     backend = fresh_covey(covey_bin, rt.db_file, "subtask", "status", "--subtask-id", tid)
-    assert backend["claim"]["lease_deadline"] == in_time
-    shown = ok(rt.execute({"action": "show", "subtask_id": tid}))
-    assert shown["ownership_health"] == "lease_expired"
-    # The same still-live agent recovers by explicitly reclaiming (newer fence).
+    assert backend["claim"]["claim_id"] == taken["claim_id"]
+    assert backend["claim"]["lease_deadline"] == taken["lease_deadline"]
+    # Once the task is free again, the same still-live agent recovers by
+    # explicitly reclaiming (newer fence).
+    rival_lets_go(covey_bin, rt.db_file, rival_token, taken)
     again = ok(rt.execute({"action": "start", "subtask_id": tid}))
-    assert again["fence_seq"] > first["fence_seq"]
-    assert again["claim_id"] != first["claim_id"]
+    assert again["fence_seq"] > taken["fence_seq"]
+    assert again["claim_id"] not in (first["claim_id"], taken["claim_id"])
     shown2 = ok(rt.execute({"action": "show", "subtask_id": tid}))
     assert shown2["ownership_health"] == "held"
 
