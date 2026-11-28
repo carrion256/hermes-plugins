@@ -229,8 +229,23 @@ def recording(calls):
     return fake
 
 
+GLOBAL_IDENTITY_FLAGS = ("--as", "--as-role")
+
+
+def without_identity(args):
+    """Drop the runtime's leading `--as`/`--as-role` flags: the CLI takes
+    global options before the subcommand, so interceptions dispatch on the
+    subcommand that follows them."""
+    tokens = [str(arg) for arg in args]
+    index = 0
+    while index + 1 < len(tokens) and tokens[index] in GLOBAL_IDENTITY_FLAGS:
+        index += 2
+    return tokens[index:]
+
+
 def is_cmd(args, *prefix):
-    return isinstance(args, (list, tuple)) and tuple(args[:len(prefix)]) == prefix
+    return isinstance(args, (list, tuple)) and tuple(
+        without_identity(args)[:len(prefix)]) == prefix
 
 
 def flag_value(argv, flag):
@@ -330,13 +345,28 @@ def db_tokens(db_path):
         return []  # DB not initialised at all
 
 
-def principals(db_path, role):
-    """Adapter-minted principals of one role, in registration order."""
-    return [row[0] for row in db_query(
+# The adapter holds ONE principal per runtime and registers it in each role it
+# needs, so per-role identity is the session: a retired role session is
+# replaced under the same principal, and the principal only changes with the
+# runtime.
+def adapter_rows(db_path):
+    """(principal, role, session_token) for every adapter-minted session."""
+    return [tuple(row) for row in db_query(
         db_path,
-        "SELECT agent_principal_id FROM sessions "
-        "WHERE agent_principal_id LIKE ? ORDER BY rowid",
-        (f"hermes-covey-tasks:{role}:%",))]
+        "SELECT agent_principal_id, role, session_token FROM sessions "
+        "WHERE agent_principal_id LIKE 'hermes-covey-tasks:%' ORDER BY rowid")]
+
+
+def adapter_principals(db_path, role):
+    """Adapter principals holding a session in one role, in registration order."""
+    return [principal for principal, session_role, _ in adapter_rows(db_path)
+            if session_role == role]
+
+
+def adapter_sessions(db_path, role):
+    """Adapter session tokens in one role, in registration order."""
+    return [token for _, session_role, token in adapter_rows(db_path)
+            if session_role == role]
 
 
 def renew_keys(db_path):
@@ -656,7 +686,7 @@ def test_parent_and_child_cannot_touch_each_others_claims(covey, tmp_path, agent
     ok(call(h, parent, action="start", subtask_id=t1))
     ok(call(h, child, action="start", subtask_id=t2))
     # Independent per-role principals for parent and child in the same profile.
-    assert len(set(principals(db, "executor"))) == 2
+    assert len(set(adapter_sessions(db, "executor"))) == 2
     err(call(h, child, action="finish", subtask_id=t1, summary="parent's?"))
     err(call(h, parent, action="release", subtask_id=t2))
     # Both claims live side by side; each owner finishes its own work.
@@ -675,7 +705,7 @@ def test_compaction_same_object_preserves_ownership(covey, covey_bin, tmp_path, 
     agent.session_id = "rotated-after-compaction"  # same object, rotated id
     res = call(h, agent, action="finish", subtask_id=tid, summary="ok after rotation")
     assert res["ok"] is True, res
-    assert len(principals(db, "executor")) == 1  # no re-registration after rotation
+    assert len(adapter_sessions(db, "executor")) == 1  # no re-registration after rotation
 
 
 def test_same_object_reset_registers_fresh_principals(covey, covey_bin, tmp_path, agent_for):
@@ -684,17 +714,17 @@ def test_same_object_reset_registers_fresh_principals(covey, covey_bin, tmp_path
     agent = agent_for("s1")
     meta_id, t1, _ = seed_worklist(covey_bin, db)
     ok(call(h, agent, action="start", subtask_id=t1))
-    first_executor = principals(db, "executor")
+    first_executor = adapter_sessions(db, "executor")
     assert len(first_executor) == 1
     h.hook("on_session_reset", session_id="s1")
     h2 = covey(db_path=str(db))  # fresh runtime on the SAME live agent object
     t2 = ok(call(h2, agent, action="add", meta_task_id=meta_id, title="next"))["subtask_id"]
     start = call(h2, agent, action="start", subtask_id=t2)
     assert start["ok"] is True, start  # fresh principals; no SessionAlreadyActive
-    executors = principals(db, "executor")
+    executors = adapter_sessions(db, "executor")
     assert len(executors) == 2 and executors[0] == first_executor[0]
     assert executors[1] != executors[0]  # a fresh per-role principal after reset
-    assert len(principals(db, "orchestrator")) == 1
+    assert len(adapter_sessions(db, "orchestrator")) == 1
 
 
 def test_self_expiry_same_task_newer_fence_old_finish_rejected(covey, covey_bin, agent_for, make_runtime):
@@ -741,7 +771,7 @@ def test_self_expiry_different_task_recovers(covey, covey_bin, agent_for, make_r
     recovered = ok(rt.execute({"action": "start", "subtask_id": other}))
     assert recovered["subtask_id"] == other and recovered["state"] == "in_progress"
     assert recovered["claim_id"] != first["claim_id"]
-    assert len(set(principals(rt.db_file, "executor"))) == 2  # fresh principal
+    assert len(set(adapter_sessions(rt.db_file, "executor"))) == 2  # fresh session
     old = ok(rt.execute({"action": "show", "subtask_id": tid}))
     assert old["subtask"]["state"] == "available"  # the retired claim was released
     assert old["ownership_health"] == "unclaimed"
@@ -772,7 +802,7 @@ def test_live_claim_blocks_different_task_without_stealing(covey, covey_bin, age
     assert ok(rt.execute({"action": "show", "subtask_id": other}))[
         "subtask"]["state"] == "available"
     assert lease_deadline(rt) == first["lease_deadline_ms"]
-    assert len(principals(rt.db_file, "executor")) == 1
+    assert len(adapter_sessions(rt.db_file, "executor")) == 1
     assert ok(rt.execute({"action": "finish", "subtask_id": tid,
                           "summary": "still mine"}))["state"] == "completed"
 
@@ -799,7 +829,7 @@ def test_unreadable_claim_status_refuses_different_task_and_keeps_authority(
     status = ok(rt.execute({"action": "status"}))
     assert status["active_claim"]["claim_id"] == first["claim_id"]
     assert status["lost_reason"] is None and status["executor_registered"] is True
-    assert len(principals(rt.db_file, "executor")) == 1
+    assert len(adapter_sessions(rt.db_file, "executor")) == 1
     assert ok(rt.execute({"action": "show", "subtask_id": other}))[
         "subtask"]["state"] == "available"
     assert ok(rt.execute({"action": "finish", "subtask_id": tid,
@@ -1174,20 +1204,22 @@ def test_malformed_output_on_claim_and_start_are_uncertain(covey, covey_bin, tmp
     assert replay["ok"] is True, replay
     assert replay["data"]["state"] == "in_progress"
 
-    # 2) Start response is malformed (claim succeeds, start envelope invalid).
+    # 2) The claim commits but its start does not: the combined call is
+    # delegated without `--start`, so the persisted task is claimed, never
+    # started.  The adapter must report that truth, never a fake success.
     # The agent owns one task at a time, so give the first task back first.
     ok(call(h, agent, action="release", subtask_id=tid))
 
-    def garbled_start(real, args, **kwargs):
-        if is_cmd(args, "subtask", "start"):
-            return {"ok": True, "data": ["nonsense"]}
+    def claim_without_start(real, args, **kwargs):
+        if is_cmd(args, "subtask", "claim"):
+            return real([arg for arg in args if arg != "--start"], **kwargs)
         return real(args, **kwargs)
 
     rid2 = str(uuid.uuid4())
-    with intercepted(monkeypatch, mod, garbled_start):
+    with intercepted(monkeypatch, mod, claim_without_start):
         partial = call(h, agent, action="start", subtask_id=second, request_id=rid2)
     err(partial)
-    assert partial["code"] == "outcome_unknown", partial
+    assert partial["code"] == "start_incomplete", partial
     data = partial["data"]
     assert data["claim_state"] == "claimed" and data["started"] is False
     assert_no_tokens(json.dumps(partial), actual_tokens=db_tokens(db))
@@ -1298,7 +1330,7 @@ def test_register_timeout_reuses_same_principal_and_key(covey, covey_bin, tmp_pa
     assert flag_value(seen[0], "--idempotency-key") == flag_value(seen[1], "--idempotency-key")
     assert second["ok"] is True and second["data"]["state"] == "in_progress", second
     principal = flag_value(seen[0], "--agent-principal-id")
-    assert principals(db, "executor") == [principal]  # one logical principal/session
+    assert adapter_principals(db, "executor") == [principal]  # one logical principal
     assert_no_tokens(json.dumps(first), actual_tokens=db_tokens(db))
 
 
@@ -1358,8 +1390,8 @@ def test_transport_timeout_boundary_is_injected_not_lock_timing(covey, covey_bin
         replay = call(h, agent, action="start", subtask_id=tid, request_id=rid)
     assert replay["ok"] is True, replay
     assert replay["data"]["state"] == "in_progress"
-    assert len(claims) == 2
-    assert flag_value(claims[0], "--idempotency-key") == flag_value(claims[1], "--idempotency-key")
+    assert len(claims) == 1  # the committed claim was reconciled, not re-issued
+    assert flag_value(claims[0], "--idempotency-key")
     shown = ok(call(h, reader, action="show", subtask_id=tid))
     assert shown["subtask"]["state"] == "in_progress"
     # One logical claim: the replay did not create a second one.
@@ -1428,7 +1460,7 @@ def test_retired_token_replay_refused_new_request_works(covey, covey_bin, agent_
     again = ok(rt.execute({"action": "start", "subtask_id": tid}))
     assert again["claim_id"] != first["claim_id"]
     assert again["fence_seq"] > first["fence_seq"]
-    assert len(set(principals(rt.db_file, "executor"))) == 2
+    assert len(set(adapter_sessions(rt.db_file, "executor"))) == 2
 
 
 def test_partial_claim_start_is_truthful_partial_state(covey, covey_bin, tmp_path, agent_for, monkeypatch):
@@ -1438,18 +1470,17 @@ def test_partial_claim_start_is_truthful_partial_state(covey, covey_bin, tmp_pat
     agent, reader = agent_for("s1"), agent_for("s2")
     meta_id, tid, _ = seed_worklist(covey_bin, db)
 
-    def fail_start(real, args, **kwargs):
-        if is_cmd(args, "subtask", "start"):
-            return {"ok": False, "code": "invalid_transition",
-                    "message": "claimed -> in_progress denied (simulated)"}
+    def claim_without_start(real, args, **kwargs):
+        if is_cmd(args, "subtask", "claim"):
+            return real([arg for arg in args if arg != "--start"], **kwargs)
         return real(args, **kwargs)
 
-    with intercepted(monkeypatch, mod, fail_start):
+    with intercepted(monkeypatch, mod, claim_without_start):
         result = call(h, agent, action="start", subtask_id=tid)
     assert result["ok"] is False
     data = result.get("data") or {}
     assert data["claim_state"] == "claimed" and data["started"] is False
-    assert result["code"] == "invalid_transition"  # engine truth, not fake error
+    assert result["code"] == "start_incomplete"  # persisted truth, not fake success
     shown = ok(call(h, reader, action="show", subtask_id=tid))
     assert shown["subtask"]["state"] == "claimed"  # the owner agent is still alive
     assert shown["ownership_health"] == "held"
@@ -2055,7 +2086,7 @@ def test_uncertain_register_retry_reuses_principal_and_token(covey, tmp_path, ag
     assert len(seen) == 2, seen
     assert flag_value(seen[0], "--agent-principal-id") == flag_value(seen[1], "--agent-principal-id")
     assert flag_value(seen[0], "--idempotency-key") == flag_value(seen[1], "--idempotency-key")
-    assert principals(db, "orchestrator") == [flag_value(seen[0], "--agent-principal-id")]
+    assert adapter_principals(db, "orchestrator") == [flag_value(seen[0], "--agent-principal-id")]
     items = ok(call(h, agent, action="lists"))["items"]
     assert len(items) == 1  # one logical worklist, no duplicate create
 
@@ -2110,19 +2141,22 @@ def test_partial_start_precommit_failure_resumes_on_retry(covey, covey_bin, tmp_
     meta_id, tid, _ = seed_worklist(covey_bin, db)
     fails = {"count": 0}
 
-    def fail_start_once(real, args, **kwargs):
-        if is_cmd(args, "subtask", "start"):
+    starts = {"count": 0}
+
+    def claim_without_start_once(real, args, **kwargs):
+        if is_cmd(args, "subtask", "claim"):
             fails["count"] += 1
             if fails["count"] == 1:
-                return {"ok": False, "code": "invalid_transition",
-                        "message": "claimed -> in_progress denied (simulated)"}
+                return real([arg for arg in args if arg != "--start"], **kwargs)
+        if is_cmd(args, "subtask", "start"):
+            starts["count"] += 1
         return real(args, **kwargs)
 
     rid = str(uuid.uuid4())
-    with intercepted(monkeypatch, mod, fail_start_once):
+    with intercepted(monkeypatch, mod, claim_without_start_once):
         first = call(h, agent, action="start", subtask_id=tid, request_id=rid)
         assert first["ok"] is False, first
-        assert first["code"] == "invalid_transition", first  # engine truth
+        assert first["code"] == "start_incomplete", first  # persisted truth
         data = first.get("data") or {}
         assert data.get("claim_id") and data.get("fence_seq") is not None
         assert data.get("started") is False
@@ -2132,7 +2166,7 @@ def test_partial_start_precommit_failure_resumes_on_retry(covey, covey_bin, tmp_
     assert retry["ok"] is True, retry  # resume the half-done start
     assert retry["data"]["state"] == "in_progress"
     assert retry["data"]["claim_id"] == data["claim_id"]  # same claim, not a second one
-    assert fails["count"] == 2  # start was actually re-issued
+    assert starts["count"] == 1  # the retained claim was resumed, not re-claimed
 
 
 def test_partial_start_committed_timeout_reports_truthful_state(covey, covey_bin, tmp_path, agent_for, monkeypatch):
@@ -2145,17 +2179,17 @@ def test_partial_start_committed_timeout_reports_truthful_state(covey, covey_bin
     mod = runtime_module(h)
     agent, reader = agent_for("s1"), agent_for("s2")
     meta_id, tid, _ = seed_worklist(covey_bin, db)
-    starts = []
+    claims = []
 
-    def lost_start(real, args, **kwargs):
-        result = real(args, **kwargs)              # start commits...
-        if is_cmd(args, "subtask", "start"):
-            starts.append(list(args))
+    def lost_claim_start(real, args, **kwargs):
+        result = real(args, **kwargs)              # claim+start commits...
+        if is_cmd(args, "subtask", "claim"):
+            claims.append(list(args))
             return dict(TIMEOUT_ENVELOPE)          # ...result lost
         return result
 
     rid = str(uuid.uuid4())
-    with intercepted(monkeypatch, mod, lost_start):
+    with intercepted(monkeypatch, mod, lost_claim_start):
         first = call(h, agent, action="start", subtask_id=tid, request_id=rid)
         err(first)
         assert first["code"] == "outcome_unknown", first
@@ -2165,8 +2199,7 @@ def test_partial_start_committed_timeout_reports_truthful_state(covey, covey_bin
         assert data["started"] is True
         retry = call(h, agent, action="start", subtask_id=tid, request_id=rid)
     assert retry["ok"] is True, retry
-    assert retry["data"]["state"] == "in_progress"
-    assert len(starts) == 1  # the committed start was recognised, not re-issued
+    assert len(claims) == 1  # the committed claim was recognised, not re-issued
     shown = ok(call(h, reader, action="show", subtask_id=tid))
     assert shown["subtask"]["state"] == "in_progress"
     assert shown["ownership_health"] == "held"
@@ -2180,8 +2213,9 @@ def test_external_reap_orchestrator_retires_token_then_recovers(covey, covey_bin
     h = covey(db_path=str(db))
     agent, reader = agent_for("s1"), agent_for("s2")
     meta_id = ok(call(h, agent, action="create", prompt="seeded"))["meta_task_id"]
-    (orch_principal,) = principals(db, "orchestrator")
-    orch_token = db_tokens(db)[-1]  # the only registration is ours
+    (orch_token,) = adapter_sessions(db, "orchestrator")
+    (orch_principal,) = adapter_principals(db, "orchestrator")
+    assert db_tokens(db)[-1] == orch_token  # the only registration is ours
     fresh_covey(covey_bin, str(db), "session", "exit", "--session-token", orch_token)
     # The SAME agent (and runtime) still holds the now-dead token.
     failed = call(h, agent, action="add", meta_task_id=meta_id, title="after reap")
@@ -2196,9 +2230,10 @@ def test_external_reap_orchestrator_retires_token_then_recovers(covey, covey_bin
     assert recovered["ok"] is True, recovered  # fresh registration, not replay
     shown = ok(call(h, reader, action="show", meta_task_id=meta_id))
     assert [t["title"] for t in shown["subtasks"]] == ["fresh orchestrator"]
-    orchestrators = principals(db, "orchestrator")
-    assert len(orchestrators) == 2 and orchestrators[0] == orch_principal
-    assert orchestrators[1] != orch_principal  # a fresh principal, never the dead one
+    orchestrators = adapter_sessions(db, "orchestrator")
+    assert len(orchestrators) == 2 and orchestrators[0] == orch_token
+    assert orchestrators[1] != orch_token  # a fresh session, never the dead one
+    assert set(adapter_principals(db, "orchestrator")) == {orch_principal}  # one principal
 
 
 def test_external_reap_idle_executor_next_start_recovers(covey, covey_bin, tmp_path, agent_for):
@@ -2215,11 +2250,9 @@ def test_external_reap_idle_executor_next_start_recovers(covey, covey_bin, tmp_p
     lost = call(h, loser, action="start", subtask_id=tid)  # loses the race for tid
     err(lost)
     assert_no_tokens(json.dumps(lost), actual_tokens=db_tokens(db))
-    executors = principals(db, "executor")
+    executors = adapter_sessions(db, "executor")
     assert len(executors) == 2  # holder's, then the loser's active-but-unclaimed one
-    (loser_token,) = [row[0] for row in db_query(
-        db, "SELECT session_token FROM sessions WHERE agent_principal_id = ?",
-        (executors[1],))]
+    loser_token = executors[1]
     assert db_query(db, "SELECT active_subtask_id FROM sessions WHERE session_token = ?",
                     (loser_token,)) == [(None,)]  # unclaimed
     assert ok(call(h, holder, action="show", subtask_id=tid))["ownership_health"] == "held"
@@ -2233,7 +2266,7 @@ def test_external_reap_idle_executor_next_start_recovers(covey, covey_bin, tmp_p
     again = call(h, loser, action="start", subtask_id=extra)
     assert again["ok"] is True, again  # idle-executor reap self-recovers
     assert again["data"]["state"] == "in_progress"
-    executors_now = principals(db, "executor")
+    executors_now = adapter_sessions(db, "executor")
     assert len(executors_now) == 3 and executors_now[2] not in executors[:2]
     assert ok(call(h, holder, action="show", subtask_id=tid))["ownership_health"] == "held"
 
@@ -2831,7 +2864,7 @@ def test_uncertain_unbound_claim_never_rebinds_released_workspace(
 
     def partial_start(real, args, **kwargs):
         nonlocal start_seen
-        if tuple(args[:2]) == ("subtask", "start") and not start_seen:
+        if is_cmd(args, "subtask", "claim") and "--start" in args and not start_seen:
             start_seen = True
             return TIMEOUT_ENVELOPE
         return real(args, **kwargs)

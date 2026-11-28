@@ -1,12 +1,12 @@
 """Covey task runtime: one durable-worklist adapter per live Hermes agent.
 
 This module owns the plugin-private half of the ``covey-tasks`` contract:
-typed action parsing, the native CLI transport, two lazily-registered role
-principals, exactly one active claim per live agent, request idempotency
-retention, lease maintenance and bounded teardown.  The host (``__init__.py``)
-owns binding real agents and the tool schema; it must never see session
-tokens.  Model-facing outputs are allowlisted and redacted for the backend
-token grammar.
+typed action parsing, the native CLI transport, one principal per runtime
+registered in each role it needs (``--as``/``--as-role``), exactly one active
+claim per live agent, request idempotency retention, lease maintenance and
+bounded teardown.  The host (``__init__.py``) owns binding real agents and the
+tool schema; it must never see session tokens.  Model-facing outputs are
+allowlisted and redacted for the backend token grammar.
 """
 
 from __future__ import annotations
@@ -82,10 +82,11 @@ CANDIDATE_KEYS = (
 
 # SessionNotActive / IllegalTransition(Session) / unknown session are all
 # rendered by the backend as conflict or not_found; only the message tells
-# them apart from claim-level conflicts.
+# them apart from claim-level conflicts.  ``--as`` lookups refuse with
+# "principal <id> has no active session in role <role>" for the same state.
 SESSION_INACTIVE_RE = re.compile(
     r"is not active; current state is|illegal transition on session\b|"
-    r"invalid session token|session not found",
+    r"invalid session token|session not found|has no active session in role",
     re.IGNORECASE,
 )
 CREATE_GUIDANCE = (
@@ -133,6 +134,7 @@ class ShowTaskAction:
 class CreateAction:
     prompt: str
     request_id: str
+    subtask_titles: tuple[str, ...] = ()  # planned subtasks created with the worklist
 
 
 @dataclass(frozen=True)
@@ -256,6 +258,18 @@ def _parse_request_id(value: Any) -> str:
         raise ActionReject("invalid_arguments", f"request_id must be a UUID: {exc}") from exc
 
 
+
+def _parse_subtask_titles(value: Any) -> tuple[str, ...]:
+    """Optional planned subtask titles, in caller order."""
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ActionReject("invalid_arguments", "subtask_titles must be a list of strings")
+    if len(value) > 200:
+        raise ActionReject("invalid_arguments", "subtask_titles accepts at most 200 titles")
+    return tuple(_parse_str(title, "subtask_titles[]") for title in value)
+
+
 def _require(args: dict, name: str) -> str:
     if name not in args:
         raise ActionReject("invalid_arguments", f"missing required field {name!r}")
@@ -306,10 +320,11 @@ def parse_action(arguments: dict) -> Any:
         offset = _parse_int(args.get("offset", 0), "offset", lo=0, hi=I64_MAX)
         return ShowMetaAction(meta_task_id=_require(args, "meta_task_id"), limit=limit, offset=offset)
     if action == "create":
-        _check_unknown(args, {"prompt", "request_id"})
+        _check_unknown(args, {"prompt", "request_id", "subtask_titles"})
         return CreateAction(
             prompt=_require(args, "prompt"),
             request_id=_parse_request_id(args.get("request_id")),
+            subtask_titles=_parse_subtask_titles(args.get("subtask_titles")),
         )
     if action == "add":
         _check_unknown(args, {"meta_task_id", "title", "priority", "request_id"})
@@ -825,6 +840,12 @@ def _is_session_inactive(payload: dict) -> bool:
     )
 
 
+def _is_session_already_active(payload: dict) -> bool:
+    """The principal already holds an active session in this role."""
+    return str(payload.get("code") or "") == "conflict" and "session already active" in str(
+        payload.get("message") or "").lower()
+
+
 def _is_definite_authority_loss(payload: dict) -> bool:
     """True only for an authoritative backend refusal; transient transport,
     OS and database faults stay uncertain until reconciliation."""
@@ -1122,6 +1143,7 @@ class _Claim:
     claim_id: str
     fence_seq: int
     lease_deadline_ms: int
+    owner_token: str = ""  # registered session token that must own this claim
     uncertain: bool = False
     request_id: str = ""  # request that created this claim (partial-start replay)
     started: bool = False
@@ -1170,7 +1192,7 @@ class CoveyRuntime:
         self._resolved_binary: str | None = None
         self._capabilities: dict | None = None
         self._capability_identity: tuple | None = None
-        self._token: dict[str, str] = {}  # role -> live token
+        self._token: dict[str, str] = {}  # role -> live session token
         self._retired: dict[str, str | None] = {}  # retired role -> pending-exit token
         self._request_states: dict[str, _RequestState] = {}
         self._claim: _Claim | None = None
@@ -1179,10 +1201,13 @@ class CoveyRuntime:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._epoch = 0
-        # Every token/principal ever retired: never re-minted or replayed.
+        # One principal per runtime, registered in each role it needs; a role
+        # session is retired on its own and re-registered under the same
+        # principal with a fresh registration key.
+        self._principal = ""
+        self._register_epoch: dict[str, int] = {}
+        # Every session token ever retired: never replayed.
         self._dead_tokens: set[str] = set()
-        self._dead_principals: set[str] = set()
-        self._token_principal: dict[str, str] = {}
         self._close_guard = threading.Lock()
         self._close_started = False
         self._last_heartbeat_mono = 0.0
@@ -1229,27 +1254,50 @@ class CoveyRuntime:
         except OSError:
             return None
 
+    @staticmethod
+    def _help_flags(payload: dict) -> frozenset[str] | None:
+        """Long option names from one ``--help --json`` answer, or ``None`` when
+        the answer carries no structured flag table at all."""
+        if payload.get("ok") is not True or not isinstance(payload.get("data"), dict):
+            return None
+        target = payload["data"].get("target")
+        if not isinstance(target, dict):
+            return None
+        flags = target.get("flags")
+        if not isinstance(flags, list):
+            return None
+        names = set()
+        for flag in flags:
+            if isinstance(flag, dict):
+                long = flag.get("long")
+                if isinstance(long, str) and long:
+                    names.add(long)
+        return frozenset(names)
+
     def _probe_capabilities(self) -> dict:
-        """DB-free ``--help`` probes; help exits before the DB is opened."""
+        """DB-free ``--help --json`` probes; help exits before the DB is opened.
+
+        Capabilities come from the structured flag table
+        (``data.target.flags[].long``), never from help prose, so a wording
+        change cannot fake support and a missing table cannot grant it.
+        """
         identity = self._binary_identity()
         if self._capabilities is not None and identity == self._capability_identity:
             return self._capabilities
-        base = self._call(["--help"])
-        meta_list = self._call(["meta", "list", "--help"])
-        create = self._call(["subtask", "create", "--help"])
-        finish = self._call(["subtask", "finish", "--help"])
+        base = self._call(["--help", "--json"])
+        meta_list = self._call(["meta", "list", "--help", "--json"])
+        create = self._call(["subtask", "create", "--help", "--json"])
+        finish = self._call(["subtask", "finish", "--help", "--json"])
+        meta_flags = self._help_flags(meta_list)
+        create_flags = self._help_flags(create)
+        finish_flags = self._help_flags(finish)
         caps = {
             "base_cli": bool(base.get("ok")),
-            "meta_list": bool(meta_list.get("ok"))
-            and "--limit" in str(meta_list.get("data", {}).get("help_text", ""))
-            and "--offset" in str(meta_list.get("data", {}).get("help_text", "")),
-            "explicit_create_policy": bool(create.get("ok"))
-            and "--completion-policy" in str(create.get("data", {}).get("help_text", ""))
-            and "--evidence-policy" in str(create.get("data", {}).get("help_text", ""))
-            and "--routing-key" in str(create.get("data", {}).get("help_text", "")),
-            "finish_receipt": bool(finish.get("ok"))
-            and "--summary" in str(finish.get("data", {}).get("help_text", ""))
-            and "--evidence-digest" in str(finish.get("data", {}).get("help_text", "")),
+            "meta_list": meta_flags is not None and {"--limit", "--offset"} <= meta_flags,
+            "explicit_create_policy": create_flags is not None
+            and {"--completion-policy", "--evidence-policy", "--routing-key"} <= create_flags,
+            "finish_receipt": finish_flags is not None
+            and {"--summary", "--evidence-digest"} <= finish_flags,
         }
         if any(
             probe.get("ok") is False and probe.get("code") in UNCERTAIN_CODES
@@ -1853,62 +1901,119 @@ class CoveyRuntime:
                 )
         return state
 
+    def _principal_id(self) -> str:
+        """One principal for this runtime, minted once and never re-derived
+        from the session/profile, so a crashed principal is never reused."""
+        if not self._principal:
+            self._principal = f"hermes-covey-tasks:{uuid.uuid4()}"
+        return self._principal
+
+    def _identity(self, role: str) -> list:
+        """``--as``/``--as-role`` identity args (global, so they precede the
+        subcommand): the CLI acts as this principal's session in the role."""
+        return ["--as", self._principal_id(), "--as-role", role]
+
+    def _session_status_token(self, role: str) -> str | None:
+        """The session token the CLI resolves for this principal and role, or
+        ``None`` when the answer proves nothing (unreadable or absent)."""
+        payload = self._call([*self._identity(role), "session", "status"])
+        if payload.get("ok") is not True or not isinstance(payload.get("data"), dict):
+            return None
+        session = payload["data"].get("session")
+        if not isinstance(session, dict):
+            return None
+        token = session.get("session_token")
+        return token if isinstance(token, str) and token else None
+
+    def _authority_token(self, role: str) -> tuple[str | None, str | None]:
+        """(token, refusal) for a claim-ownership proof.
+
+        The registered token stays the authority; the CLI's own resolution of
+        ``--as <principal> --as-role <role>`` is consulted and must agree.  A
+        resolution that names a different session means ownership cannot be
+        established for this runtime, so it is refused rather than assumed.
+        """
+        token = self._token.get(role)
+        if token is None:
+            return None, None
+        resolved = self._session_status_token(role)
+        if resolved is not None and resolved != token:
+            return None, (
+                f"--as {role} resolves to a session this runtime did not register; "
+                "claim ownership cannot be established"
+            )
+        return token, None
+
     def _register_role(self, role: str, state: _RequestState) -> tuple[str, str | None, dict | None]:
-        """Lazy role registration; the registration substep is retained so an
-        explicit same-request retry reuses the original principal and key.
-        Returns (role, token, error_envelope)."""
+        """Lazy role registration under the runtime's one principal.
+
+        Returns (role, token, error_envelope).  The registration key carries the
+        role's registration epoch so a retry reuses the exact same key (the
+        engine answers from its idempotency record) while a session retired by
+        this runtime is never replayed: a replay that still hands back a retired
+        session advances the epoch once and registers a fresh one.
+        """
         if role in self._token:
             token = self._token[role]
             state.tokens[role] = token
             return role, token, None
-        principal = state.principals.get(role)
-        if principal is None:
-            # Fresh per-runtime AND per-role principal; never derived from
-            # session/profile, so a crashed principal is never reused.
-            principal = f"hermes-covey-tasks:{role}:{uuid.uuid4()}"
-            state.principals[role] = principal
-        elif principal in self._dead_principals:
+        principal = self._principal_id()
+        state.principals[role] = principal
+        for _attempt in range(2):
+            epoch = self._register_epoch.get(role, 0)
+            payload = self._call(
+                [
+                    "session", "register",
+                    _opt("--agent-principal-id", principal),
+                    _opt("--agent-instance-id", f"{self.instance_id}:{role}"),
+                    _opt("--role", role),
+                    _opt("--idempotency-key", f"{principal}:register:{role}:{epoch}"),
+                ]
+            )
+            if payload.get("ok") is not True or not isinstance(payload.get("data"), dict):
+                if _is_session_already_active(payload):
+                    live = self._session_status_token(role)
+                    if live is not None and live not in self._dead_tokens:
+                        # The principal already holds this role's session; adopt
+                        # it instead of minting a duplicate.
+                        self._token[role] = live
+                        state.tokens[role] = live
+                        return role, live, None
+                    if live is not None:
+                        # A retired session still occupies the role: exit it, then
+                        # register a replacement under the same principal.
+                        self._attempt_exit(role, live, NORMAL_TIMEOUT)
+                        self._mark_dead(live)
+                        self._register_epoch[role] = epoch + 1
+                        continue
+                break
+            token = payload["data"].get("session_token")
+            if not (isinstance(token, str) and token):
+                return role, None, _envelope_failure(
+                    "invalid_envelope", "session register returned no session token"
+                )
+            if token in self._dead_tokens:
+                # Never remint retired authority: advance the epoch and let the
+                # bounded loop register a different session.
+                self._register_epoch[role] = epoch + 1
+                continue
+            if self._closed:
+                # Late in-flight registration must not publish authority.
+                self._attempt_exit(
+                    role, token, max(0.1, min(self.teardown_timeout, NORMAL_TIMEOUT)),
+                    teardown=True,
+                )
+                return role, None, _envelope_failure(
+                    "closed", "runtime closed during session registration"
+                )
+            self._token[role] = token
+            state.tokens[role] = token
+            return role, token, None
+        if payload.get("ok") is True:
             return role, None, _envelope_failure(
                 "replay_refused",
-                "the principal registered for this request_id was retired; "
-                "issue a new explicit action with a fresh request_id",
-            )
-        payload = self._call(
-            [
-                "session", "register",
-                _opt("--agent-principal-id", principal),
-                _opt("--agent-instance-id", f"{self.instance_id}:{role}"),
-                _opt("--role", role),
-                _opt("--idempotency-key", f"{principal}:register"),
-            ]
-        )
-        if payload.get("ok") is True and isinstance(payload.get("data"), dict):
-            token = payload["data"].get("session_token")
-            if isinstance(token, str) and token:
-                if token in self._dead_tokens:
-                    # Idempotent register replay handed back a token we already
-                    # retired; never remint retired authority.
-                    self._dead_principals.add(principal)
-                    return role, None, _envelope_failure(
-                        "replay_refused",
-                        "registration replay returned a retired session; "
-                        "issue a new explicit action with a fresh request_id",
-                    )
-                if self._closed:
-                    # Late in-flight registration must not publish authority.
-                    self._attempt_exit(
-                        role, token, max(0.1, min(self.teardown_timeout, NORMAL_TIMEOUT)),
-                        teardown=True,
-                    )
-                    return role, None, _envelope_failure(
-                        "closed", "runtime closed during session registration"
-                    )
-                self._token[role] = token
-                self._token_principal[token] = principal
-                state.tokens[role] = token
-                return role, token, None
-            return role, None, _envelope_failure(
-                "invalid_envelope", "session register returned no session token"
+                "registration keeps replaying a retired session; "
+                "issue a new explicit action",
             )
         if payload.get("code") in UNCERTAIN_CODES:
             state.uncertain = True
@@ -1956,6 +2061,7 @@ class CoveyRuntime:
 
     def _ensure_role(self, role: str, state: _RequestState, action: Any):
         """Returns (token, failure_envelope_or_None)."""
+        fresh = role not in self._token
         registered_role, token, error = self._register_role(role, state)
         if token is None:
             if error is None:
@@ -1964,25 +2070,54 @@ class CoveyRuntime:
                     failed_op=f"{role} session registration",
                 )
             return None, error
+        if fresh:
+            return token, None
+        # A cached session is proved live before the adapter acts as it: `--as`
+        # would otherwise register a replacement silently and hide an external
+        # reap, which must be reported as the retired role it is.
+        probe = self._call([*self._identity(role), "session", "status"])
+        if _is_session_inactive(probe):
+            message = str(probe.get("message") or "no active session")
+            self._retire_role(role, f"{role} session is no longer active: {message}")
+            return None, _envelope_failure(
+                "session_not_active",
+                f"the {role} session is no longer active ({message}); it was retired — "
+                "issue a new explicit action",
+                data={
+                    "retired_role": role,
+                    "note": "the session was no longer active and was retired; "
+                            "issue a new explicit action",
+                },
+            )
         return token, None
 
     def _do_create(self, action: CreateAction, state: _RequestState) -> dict:
         token, error = self._ensure_role("orchestrator", state, action)
         if token is None:
             return error
-        payload = self._call(
-            ["meta", "submit", _opt("--session-token", token), _opt("--prompt-text", action.prompt),
-             _opt("--idempotency-key", f"{token}:meta-submit:{action.request_id}")]
-        )
+        argv = [*self._identity("orchestrator"), "meta", "submit",
+                _opt("--prompt-text", action.prompt)]
+        for title in action.subtask_titles:
+            argv.append(_opt("--subtask-title", title))
+        argv.append(_opt("--idempotency-key", f"{token}:meta-submit:{action.request_id}"))
+        payload = self._call(argv)
         if payload.get("ok") is True and isinstance(payload.get("data"), dict):
-            meta_task_id = payload["data"].get("meta_task_id")
+            data = payload["data"]
+            meta_task_id = data.get("meta_task_id")
             if isinstance(meta_task_id, str) and meta_task_id:
+                result = {
+                    "meta_task_id": meta_task_id,
+                    "state": data["state"] if isinstance(data.get("state"), str) else "planning",
+                }
+                rows = data.get("subtasks")
+                if action.subtask_titles and isinstance(rows, list):
+                    result["subtasks"] = [
+                        {"subtask_id": row["subtask_id"], "title": row.get("title")}
+                        for row in rows
+                        if isinstance(row, dict) and isinstance(row.get("subtask_id"), str)
+                    ]
                 return self._ok(
-                    {
-                        "meta_task_id": meta_task_id,
-                        "state": "planning",
-                        **self._first_guidance("create", CREATE_GUIDANCE),
-                    },
+                    {**result, **self._first_guidance("create", CREATE_GUIDANCE)},
                     action.request_id,
                 )
         return self._failure_or_uncertain(payload, state, action.request_id, "meta submit",
@@ -1996,8 +2131,7 @@ class CoveyRuntime:
         # evidence. Completed/cancelled worklists are refused by the engine
         # with a conflict; we never reopen or silently roll over.
         payload = self._call(
-            ["subtask", "create",
-             _opt("--session-token", token),
+            [*self._identity("orchestrator"), "subtask", "create",
              _opt("--meta-task-id", action.meta_task_id),
              _opt("--title", action.title),
              _opt("--kind", "work"),
@@ -2080,7 +2214,9 @@ class CoveyRuntime:
                     "invalid_envelope", "subtask status claim had unexpected shape",
                     action.request_id,
                 )
-            token = self._token.get("executor")
+            token, authority_error = self._authority_token("executor")
+            if authority_error is not None:
+                return self._fail("outcome_unknown", authority_error, action.request_id)
             if self._live_claim_matches(live_claim, claim, token):
                 claim.lease_deadline_ms = live_claim["lease_deadline"]
                 persisted = status["subtask"].get("state")
@@ -2098,7 +2234,7 @@ class CoveyRuntime:
                         claim.uncertain = False
                         return self._ok(self._started_data(claim), action.request_id)
                     if persisted == "claimed":
-                        return self._issue_start(action, token, claim)
+                        return self._issue_start(action, claim)
                 if claim.subtask_id != action.subtask_id:
                     # Valid live authority is never stolen or released here.
                     return self._fail(
@@ -2155,6 +2291,9 @@ class CoveyRuntime:
                 action.request_id,
                 data={"subtask_id": action.subtask_id, "completion_policy": task["completion_policy"]},
             )
+        adopted = self._adopt_persisted_claim(action, status)
+        if adopted is not None:
+            return adopted
         bound_workspace = ""
         lock_acquired = False
         published = False
@@ -2188,14 +2327,27 @@ class CoveyRuntime:
                 # never strand the worktree flock on an unpublished start.
                 self._release_workspace_lock()
                 return error
+            owner, authority_error = self._authority_token("executor")
+            if owner is None:
+                # Authority for this principal+role could not be established:
+                # refuse before any claim/subprocess side effect.
+                self._release_workspace_lock()
+                return self._fail(
+                    "permission_denied",
+                    authority_error or "the executor session authority is unavailable",
+                    action.request_id,
+                )
             # Try to exit a retired pending token once, on the action thread.
             pending = self._retired.get("executor")
             if pending is not None:
                 self._retired["executor"] = None
                 self._attempt_exit("executor", pending, NORMAL_TIMEOUT)
 
+            # One transaction: the claim and its start commit together, so an
+            # accepted call is an in-progress task, not a half-done claim.
             claim_payload = self._call(
-                ["subtask", "claim", _opt("--session-token", token), _opt("--subtask-id", action.subtask_id),
+                [*self._identity("executor"), "subtask", "claim", "--start",
+                 _opt("--subtask-id", action.subtask_id),
                  _opt("--lease-duration-ms", self.lease_duration_ms),
                  _opt("--idempotency-key", f"{token}:claim:{action.request_id}")]
             )
@@ -2212,42 +2364,164 @@ class CoveyRuntime:
                     return self._fail(
                         "invalid_envelope", "claim response had unexpected shape", action.request_id
                     )
-            else:
-                # A reaped idle executor (SessionNotActive) is retired here so the
-                # next explicit start registers a fresh principal.
-                env = self._failure_or_uncertain(
-                    claim_payload, state, action.request_id, "subtask claim", role="executor",
-                )
-                self._release_workspace_lock()
-                return env
-            # Publication is atomic: _set_claim refuses under the same guard that
-            # serializes close()'s revocation, so a claim whose backend response
-            # passed every earlier _closed check can still never publish into a
-            # revoked runtime (the thread holds the runtime lock and can pass
-            # any check-then-check pattern close's budget branch).
-            if not self._set_claim(claim_id, fence_seq, lease_deadline,
-                                   action.subtask_id, action.request_id,
-                                   bound_workspace):
-                # The native claim truthfully stays with lease expiry; only local
-                # handles (flock/cwd routing) are released, nothing is published.
-                self._release_workspace_lock()
-                return self._fail(
-                    "closed",
-                    "runtime closed before the claim could be applied",
-                    action.request_id,
-                )
-            published = True
-            return self._issue_start(action, token, self._claim)
+                # Publication is atomic: _set_claim refuses under the same guard
+                # that serializes close()'s revocation, so a claim whose backend
+                # response passed every earlier _closed check can still never
+                # publish into a revoked runtime.
+                if not self._set_claim(claim_id, fence_seq, lease_deadline,
+                                       action.subtask_id, action.request_id,
+                                       bound_workspace, owner):
+                    # The native claim truthfully stays with lease expiry; only
+                    # local handles are released, nothing is published.
+                    self._release_workspace_lock()
+                    return self._fail(
+                        "closed",
+                        "runtime closed before the claim could be applied",
+                        action.request_id,
+                    )
+                published = True
+                return self._confirm_start(action)
+            # The combined call failed.  Claim and start share one transaction,
+            # so a definite failure leaves nothing behind; an uncertain envelope
+            # may still have committed a claim, which is reported from the
+            # persisted state instead of being installed as local authority
+            # (the claim ids were never received).
+            env = self._failure_or_uncertain(
+                claim_payload, state, action.request_id, "subtask claim", role="executor",
+            )
+            persisted = self._persisted_claim_data(action, owner)
+            if persisted is not None and "data" not in env:
+                env["data"] = persisted
+            self._release_workspace_lock()
+            return env
         finally:
             if lock_acquired and not published and self._ws_lock is not None:
                 self._release_workspace_lock()
 
-    def _issue_start(self, action: StartAction, token: str, claim: _Claim) -> dict:
-        """Issue (or replay with the retained key) `subtask start` for a held claim."""
+    def _confirm_start(self, action: StartAction) -> dict:
+        """Confirm the start half of an accepted ``claim --start`` against the
+        persisted state.  The claim is proven by its own reply; the start is
+        never assumed from the envelope."""
+        claim = self._claim
+        if claim is None:
+            return self._fail(
+                "invalid_envelope", "the accepted claim was not published", action.request_id
+            )
+        status = self._read_task_state(claim.subtask_id)
+        persisted = status["subtask"].get("state") if status is not None else None
+        if persisted != "in_progress":
+            return self._partial_start(action, claim, persisted)
+        if self._closed:
+            # Teardown already revoked state; do not publish authority.
+            self._claim = None
+            self._release_workspace_lock()
+            self._guarded_workspace = claim.workspace or self._guarded_workspace
+            self._stop_event.set()
+            return self._fail(
+                "closed",
+                "runtime closed before the start result could be applied",
+                action.request_id,
+            )
+        claim.started = True
+        self._drop_replaced_guard()
+        claim.uncertain = False
+        return self._ok(self._started_data(claim), action.request_id)
+
+    def _partial_start(self, action: StartAction, claim: _Claim,
+                       persisted: str | None) -> dict:
+        """Truthful partial state: the claim is held but not started."""
+        claim.uncertain = persisted is None
+        return self._fail(
+            "start_incomplete",
+            "the claim was acquired but the subtask is not in progress; retry with the "
+            "same request_id to issue start on the retained claim",
+            action.request_id,
+            data={
+                "subtask_id": action.subtask_id,
+                "claim_id": claim.claim_id,
+                "fence_seq": claim.fence_seq,
+                "state": persisted if persisted is not None else "unknown",
+                "claim_state": persisted if persisted is not None else "unknown",
+                "started": (persisted == "in_progress") if persisted is not None else None,
+                "note": "claim succeeded but start did not complete; retry with the same "
+                        "request_id to re-issue start, or release the claim",
+            },
+        )
+
+    def _persisted_claim_data(self, action: StartAction, owner: str | None) -> dict | None:
+        """The persisted truth about a claim whose reply was lost, or ``None``
+        when no claim owned by this runtime's session can be established."""
+        if owner is None:
+            return None
+        status = self._read_task_state(action.subtask_id)
+        if status is None:
+            return None
+        live = status.get("claim")
+        if not isinstance(live, dict) or live.get("owner_session_token") != owner:
+            return None
+        persisted = status["subtask"].get("state")
+        state_name = persisted if isinstance(persisted, str) else "unknown"
+        return {
+            "subtask_id": action.subtask_id,
+            "claim_id": live.get("claim_id") if isinstance(live.get("claim_id"), str) else None,
+            "fence_seq": live.get("fence_seq") if _is_int(live.get("fence_seq")) else None,
+            "state": state_name,
+            "claim_state": state_name,
+            "started": persisted == "in_progress",
+            "note": "the claim reply was lost; this is the persisted state — retry with the "
+                    "same request_id, or reconcile with show",
+        }
+
+    def _adopt_persisted_claim(self, action: StartAction, status: dict) -> dict | None:
+        """Reconcile a claim this runtime's executor session already holds.
+
+        A lost reply leaves no local claim, but the engine's row is proof: when
+        it names this session, the lease is live and the subtask is claimed or
+        in progress, the claim is published and the PERSISTED start state is
+        reported instead of claiming a second time.
+        """
+        if self._claim is not None or action.workspace:
+            return None
+        persisted = status["subtask"].get("state")
+        if persisted not in ("claimed", "in_progress"):
+            return None
+        live = status.get("claim")
+        if not isinstance(live, dict):
+            return None
+        token, authority_error = self._authority_token("executor")
+        if token is None or authority_error is not None:
+            return None
+        if not (
+            live.get("owner_session_token") == token
+            and isinstance(live.get("claim_id"), str)
+            and _is_int(live.get("fence_seq"))
+            and _is_int(live.get("lease_deadline"))
+            and live["lease_deadline"] > self._observed_now_ms()
+        ):
+            return None
+        if not self._set_claim(live["claim_id"], live["fence_seq"], live["lease_deadline"],
+                               action.subtask_id, action.request_id, "", token):
+            return self._fail(
+                "closed", "runtime closed before the claim could be applied", action.request_id
+            )
+        claim = self._claim
+        if claim is None:
+            return self._fail(
+                "invalid_envelope", "the reconciled claim was not published", action.request_id
+            )
+        if persisted == "in_progress":
+            claim.started = True
+            claim.uncertain = False
+            return self._ok(self._started_data(claim), action.request_id)
+        return self._partial_start(action, claim, persisted)
+
+    def _issue_start(self, action: StartAction, claim: _Claim) -> dict:
+        """Issue (or replay with the retained key) `subtask start` for a claim
+        the engine persisted without starting it."""
         start_payload = self._call(
-            ["subtask", "start", _opt("--session-token", token), _opt("--claim-id", claim.claim_id),
-             _opt("--fence-seq", claim.fence_seq),
-             _opt("--idempotency-key", f"{token}:start:{action.request_id}")]
+            [*self._identity("executor"), "subtask", "start",
+             _opt("--claim-id", claim.claim_id), _opt("--fence-seq", claim.fence_seq),
+             _opt("--idempotency-key", f"{claim.owner_token}:start:{action.request_id}")]
         )
         if start_payload.get("ok") is True and isinstance(start_payload.get("data"), dict):
             if self._closed:
@@ -2301,6 +2575,7 @@ class CoveyRuntime:
             exit_code=start_payload.get("exit_code") if isinstance(start_payload.get("exit_code"), int) else None,
             data=data,
         )
+
 
     def _read_task_state(self, subtask_id: str) -> dict | None:
         payload = self._call(["subtask", "status", _opt("--subtask-id", subtask_id)])
@@ -2463,13 +2738,14 @@ class CoveyRuntime:
             expected_kind = "released"
         receipt_kind = expected_kind if expected_kind in ("succeeded", "retryable_failure",
                                                           "terminal_failure") else None
+        identity = self._identity("executor")
         if op == "release":
             # Release lives under `claim`, not `subtask` (no SubtaskCommand::Release).
-            argv = ["claim", "release", _opt("--session-token", token), _opt("--claim-id", claim.claim_id),
+            argv = [*identity, "claim", "release", _opt("--claim-id", claim.claim_id),
                     _opt("--fence-seq", claim.fence_seq),
                     _opt("--idempotency-key", f"{token}:{op}:{action.request_id}")]
         else:
-            argv = ["subtask", op, _opt("--session-token", token), _opt("--claim-id", claim.claim_id),
+            argv = [*identity, "subtask", op, _opt("--claim-id", claim.claim_id),
                     _opt("--fence-seq", claim.fence_seq), *argv_tail]
             if evidence is not None:
                 argv.append(_opt("--evidence-digest", evidence))
@@ -2609,7 +2885,8 @@ class CoveyRuntime:
             self._replaced_guard = None
 
     def _set_claim(self, claim_id: str, fence_seq: int, lease_deadline_ms: int,
-                   subtask_id: str, request_id: str, workspace: str = "") -> bool:
+                   subtask_id: str, request_id: str, workspace: str = "",
+                   owner_token: str = "") -> bool:
         # Publication is atomic against close()'s revocation on the same
         # _close_guard used by workspace_guard and the revoke block: an
         # in-flight action thread holds the runtime lock, so close's budget
@@ -2623,6 +2900,7 @@ class CoveyRuntime:
             if self._closed:
                 return False  # revoked: never publish authority after revocation
             self._claim = _Claim(
+                owner_token=owner_token,
                 subtask_id=subtask_id, claim_id=claim_id, fence_seq=fence_seq,
                 lease_deadline_ms=lease_deadline_ms, request_id=request_id,
                 workspace=workspace,
@@ -2700,7 +2978,7 @@ class CoveyRuntime:
             heartbeat_due = (now - self._last_heartbeat_mono) * 1000 >= self.heartbeat_interval_ms
             renew_due = (now - self._last_renew_mono) * 1000 >= self.renew_interval_ms
             if heartbeat_due:
-                hb = self._call(["session", "heartbeat", _opt("--session-token", token)])
+                hb = self._call([*self._identity("executor"), "session", "heartbeat"])
                 if self._closed:
                     return  # a result returning after teardown publishes nothing
                 self._last_heartbeat_mono = time.monotonic()
@@ -2737,7 +3015,8 @@ class CoveyRuntime:
                                   self.lease_duration_ms))
         # Fresh key every tick: never replay a previous tick's idempotency key.
         payload = self._call(
-            ["claim", "renew", _opt("--session-token", token), _opt("--claim-id", claim.claim_id),
+            [*self._identity("executor"), "claim", "renew",
+             _opt("--claim-id", claim.claim_id),
              _opt("--fence-seq", claim.fence_seq), _opt("--extend-by-ms", extend_by_ms)]
         )
         if self._closed:
@@ -2766,8 +3045,10 @@ class CoveyRuntime:
         if self._closed:
             return False
         claim = self._claim
-        token = self._token.get("executor")
-        if claim is None or token is None:
+        if claim is None:
+            return False
+        token = claim.owner_token or self._token.get("executor")
+        if token is None:
             return False
         status = self._read_task_state(claim.subtask_id)
         if status is None:
@@ -2783,21 +3064,27 @@ class CoveyRuntime:
         return False
 
     def _mark_dead(self, token: str | None) -> None:
-        """Record a retired token (and its principal) so it is never re-minted
-        or replayed, even after its pending exit slot is cleared."""
-        if token is None:
-            return
-        self._dead_tokens.add(token)
-        principal = self._token_principal.get(token)
-        if principal is not None:
-            self._dead_principals.add(principal)
+        """Record a retired session token so it is never replayed, even after
+        its pending exit slot is cleared.  The runtime's principal is NOT
+        retired with it: the role session is re-registered under the same
+        principal with the next registration epoch."""
+        if token is not None:
+            self._dead_tokens.add(token)
+
+    def _drop_session(self, role: str) -> str | None:
+        """Retire one role's session: its token is never replayed, and its
+        registration key advances so the next registration mints a new one."""
+        token = self._token.pop(role, None)
+        self._mark_dead(token)
+        self._register_epoch[role] = self._register_epoch.get(role, 0) + 1
+        return token
 
     def _retire_role(self, role: str, reason: str) -> None:
         if role == "executor":
             self._retire_executor(reason)
             return
         # Orchestrator: reaped/exited sessions have nothing left to exit.
-        self._mark_dead(self._token.pop(role, None))
+        self._drop_session(role)
 
     def _retire_executor(self, reason: str) -> None:
         """Definite authority loss: retire the executor TOKEN itself, record
@@ -2809,10 +3096,9 @@ class CoveyRuntime:
             self._guarded_workspace = claim.workspace  # open guard until fresh valid start
         self._lost_reason = reason
         self._stop_event.set()
-        token = self._token.pop("executor", None)
+        token = self._drop_session("executor")
         if token is not None:
             self._retired["executor"] = token
-            self._mark_dead(token)
 
     def _clear_claim_and_retire_executor(self) -> dict | None:
         """Definite outcome cleared: clear claim, stop renewals, retire token
@@ -2822,16 +3108,20 @@ class CoveyRuntime:
         self._release_workspace_lock()
         if claim is not None and claim.workspace and self._guarded_workspace is None:
             self._guarded_workspace = claim.workspace  # open guard until fresh valid start
-        self._stop_event.set()
-        token = self._token.pop("executor", None)
+        token = self._drop_session("executor")
         diagnostics = None
         if token is not None:
-            self._mark_dead(token)
             diagnostics = self._attempt_exit("executor", token, NORMAL_TIMEOUT)
         return diagnostics
 
     def _attempt_exit(self, role: str, token: str, timeout: float, *,
                       teardown: bool = False) -> dict | None:
+        """Exit ONE specific session, by its token.
+
+        This is the only command that must not act as "the principal's current
+        session in this role": teardown retires an exact session, and ``--as``
+        would target whatever session that role holds by then.
+        """
         if not token:
             return None
         if self._closed and not teardown:

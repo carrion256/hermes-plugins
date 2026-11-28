@@ -28,9 +28,32 @@ BLOCKER = {
     ],
     "next_step": NEXT_STEP,
 }
-# Every capability probe asks for --help; one help text answers them all.
-HELP_TEXT = ("--limit --offset --completion-policy --evidence-policy "
-             "--routing-key --summary --evidence-digest")
+# Every capability probe asks for `--help --json`; one structured flag table
+# answers them all (the runtime reads `data.target.flags[].long`).
+HELP_FLAGS = ("--limit", "--offset", "--completion-policy", "--evidence-policy",
+              "--routing-key", "--summary", "--evidence-digest")
+
+
+def help_envelope():
+    return {"ok": True, "data": {"target": {"flags": [{"long": flag} for flag in HELP_FLAGS]}}}
+
+
+
+GLOBAL_IDENTITY_FLAGS = ("--as", "--as-role")
+
+
+def without_identity(argv):
+    """Drop the runtime's `--as`/`--as-role` flags: these fakes dispatch on
+    the subcommand, which the CLI requires after the global flags."""
+    stripped = []
+    index = 0
+    while index < len(argv):
+        if argv[index] in GLOBAL_IDENTITY_FLAGS and index + 1 < len(argv):
+            index += 2
+            continue
+        stripped.append(argv[index])
+        index += 1
+    return stripped
 
 
 def new_agent(session_id):
@@ -65,10 +88,12 @@ def fake_transport():
     def call(command_args):
         argv = [str(arg) for arg in command_args]
         if "--help" in argv:
-            return {"ok": True, "data": {"help_text": HELP_TEXT}}
+            return help_envelope()
+        argv = without_identity(argv)
         if argv[:2] == ["session", "register"]:
             return {"ok": True, "data": {"session_token": TOKEN}}
         if argv[:2] == ["subtask", "claim"]:
+            state["started"] = "--start" in argv
             return {"ok": True, "data": {"claim_id": CLAIM, "fence_seq": 1,
                                          "lease_deadline": now_ms() + 300_000}}
         if argv[:2] == ["subtask", "start"]:

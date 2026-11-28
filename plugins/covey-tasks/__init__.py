@@ -111,8 +111,9 @@ TOOL_SCHEMA = {
         "provenance, self-reported claims must be re-verified); "
         "candidates(role, [meta_task_id, routing_key, limit]), availability "
         "([meta_task_id, routing_key]) and stuck(older_than_ms, [limit]) "
-        "read-only scheduler diagnostics; create(prompt) for a new "
-        "finite worklist; add(meta_task_id, title, priority) for a work task; "
+        "read-only scheduler diagnostics; create(prompt[, subtask_titles]) for a "
+        "new finite worklist (titles are created with it in one call); "
+        "add(meta_task_id, title, priority) for a work task; "
         "start(subtask_id, [workspace]) to claim+start the exact task, "
         "optionally binding it to a canonical linked Git worktree (cooperative "
         "workspace isolation: file/terminal cwd is routed there, explicit file "
@@ -144,6 +145,13 @@ TOOL_SCHEMA = {
             "meta_task_id": {"type": "string"},
             "subtask_id": {"type": "string"},
             "prompt": {"type": "string"},
+            "subtask_titles": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": ("create only: planned subtask titles to add to the "
+                                "new worklist in one call; the result names the "
+                                "created subtask ids."),
+            },
             "title": {"type": "string"},
             "summary": {"type": "string"},
             "failure_code": {"type": "string"},
